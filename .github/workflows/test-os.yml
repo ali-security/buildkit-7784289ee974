@@ -5,26 +5,81 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run (empty runs the full suite)'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.21"
   DESTDIR: "./bin"
 
 jobs:
+  module-zip:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: src
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache-dependency-path: src/go.sum
+      -
+        name: Create module zip
+        run: |
+          set -euo pipefail
+          helper="${RUNNER_TEMP}/modzip-helper"
+          out="${RUNNER_TEMP}/modzip-out"
+          mkdir -p "${helper}" "${out}"
+          cat > "${helper}/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "${helper}"
+          go mod init example.com/modzip
+          go get golang.org/x/mod@v0.17.0
+          go run . github.com/moby/buildkit v0.14.1 "${GITHUB_WORKSPACE}/src" "${out}/v0.14.1.zip"
+          unzip -l "${out}/v0.14.1.zip" | tail -1
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/modzip-out/v0.14.1.zip
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +100,10 @@ jobs:
         uses: docker/setup-buildx-action@v3
       -
         name: Build
-        uses: docker/bake-action@v4
+        uses: docker/bake-action@v5
+        env:
+          DOCKER_BUILD_SUMMARY: false
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           provenance: false
           targets: binaries-for-test
@@ -68,6 +126,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: windows-2022
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -129,6 +188,10 @@ jobs:
           SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
         run: |
           mkdir -p ./bin/testreports
+          filterArgs=()
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            filterArgs=("-run" "^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))\$")
+          fi
           gotestsum \
             --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
             --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
@@ -136,18 +199,8 @@ jobs:
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${{ env.TESTFLAGS }} "${filterArgs[@]}"
         shell: bash
-      -
-        name: Send to Codecov
-        if: always()
-        uses: codecov/codecov-action@v4
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: false
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
       -
         name: Generate annotations
         if: always()
@@ -167,8 +220,94 @@ jobs:
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
 
+  test-macos:
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      TESTFLAGS: "-v --parallel=6 --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      GOTESTSUM_VERSION: "v1.9.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          -
+            pkg: ./...
+            skip-integration-tests: 1
+    steps:
+      -
+        name: Prepare
+        run: |
+          echo "TEST_REPORT_NAME=${{ github.job }}-$(echo "${{ matrix.pkg }}-${{ matrix.skip-integration-tests }}" | tr -dc '[:alnum:]-\n\r' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache-dependency-path: go.sum
+      -
+        name: Install gotestsum
+        run: |
+          go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
+        run: |
+          mkdir -p ./bin/testreports
+          # Many buildkit packages (cache, snapshot, source/*, worker, ...) are
+          # linux/windows-only and do not compile on darwin, so `./...` cannot
+          # be passed as-is. Keep every package whose tests build on darwin:
+          # first drop packages go list reports as unbuildable, then
+          # compile-probe the rest (without running them) and drop build failures.
+          go list -mod=vendor -e -test -f '{{if or .Error .DepsErrors}}{{.ImportPath}}{{end}}' ${{ matrix.pkg }} \
+            | sed -E 's/ \[.*\]$//; s/\.test$//; s/_test$//' | sort -u > "${RUNNER_TEMP}/darwin-unbuildable.txt"
+          go list -mod=vendor -e ${{ matrix.pkg }} | sort -u | comm -23 - "${RUNNER_TEMP}/darwin-unbuildable.txt" > "${RUNNER_TEMP}/darwin-candidates.txt"
+          if ! go test -mod=vendor -count=1 -run '^$' -exec /usr/bin/true -covermode atomic -coverprofile "${RUNNER_TEMP}/darwin-probe-cover.txt" $(cat "${RUNNER_TEMP}/darwin-candidates.txt") > "${RUNNER_TEMP}/darwin-probe.txt" 2>&1; then
+            echo "compile probe: some packages do not build on darwin"
+            awk '$1 != "ok" && $1 != "?"' "${RUNNER_TEMP}/darwin-probe.txt"
+          fi
+          awk '($1 == "#") || ($1 == "FAIL" && (index($0, "[build failed]") || index($0, "[setup failed]"))) {print $2}' "${RUNNER_TEMP}/darwin-probe.txt" | sort -u >> "${RUNNER_TEMP}/darwin-unbuildable.txt"
+          sort -u -o "${RUNNER_TEMP}/darwin-unbuildable.txt" "${RUNNER_TEMP}/darwin-unbuildable.txt"
+          comm -23 "${RUNNER_TEMP}/darwin-candidates.txt" "${RUNNER_TEMP}/darwin-unbuildable.txt" > "${RUNNER_TEMP}/darwin-pkgs.txt"
+          echo "Packages excluded on darwin (do not compile on darwin: linux/windows-only build constraints):"
+          sed 's/^/  /' "${RUNNER_TEMP}/darwin-unbuildable.txt"
+          echo "Testing $(wc -l < "${RUNNER_TEMP}/darwin-pkgs.txt") packages on darwin"
+          filterArgs=()
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            filterArgs=("-run" "^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))\$")
+          fi
+          gotestsum \
+            --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
+            --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
+            --packages="$(tr '\n' ' ' < "${RUNNER_TEMP}/darwin-pkgs.txt")" \
+            -- \
+              "-mod=vendor" \
+              "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
+              "-covermode" "atomic" ${{ env.TESTFLAGS }} "${filterArgs[@]}"
+        shell: bash
+      -
+        name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ env.TEST_REPORT_NAME }}
+          path: ./bin/testreports
+          retention-days: 1
+
   test-freebsd-amd64:
-    runs-on: macos-13
+    # Disabled on the fork: the FreeBSD 13 package repository
+    # (pkg.freebsd.org/FreeBSD:13:amd64) was removed at FreeBSD 13 EOL, so the
+    # freebsd/FreeBSD-13.2-RELEASE Vagrant box can no longer `pkg install`
+    # rsync/git/runj and the VM never provisions.
+    if: false
+    runs-on: macos-15-intel
+    timeout-minutes: 50
     needs:
       - build
     env:

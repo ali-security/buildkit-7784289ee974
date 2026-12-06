@@ -23,8 +23,10 @@ ARG XX_VERSION=1.4.0
 ARG BUILDKIT_DEBUG
 
 # minio for s3 integration tests
-FROM minio/minio:${MINIO_VERSION} AS minio
-FROM minio/mc:${MINIO_MC_VERSION} AS minio-mc
+# minio/minio and minio/mc were removed from Docker Hub (MinIO community
+# project archived); use Bitnami's archived builds of the same 2022-05 releases.
+FROM bitnamilegacy/minio:2022.5.4 AS minio
+FROM bitnamilegacy/minio-client:2022.5.4 AS minio-mc
 
 # xx is a helper for cross-compilation
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
@@ -329,7 +331,11 @@ ARG TARGETPLATFORM
 RUN --mount=target=/root/.cache,type=cache <<EOT
   set -ex
   xx-go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
-  xx-go install "github.com/wadey/gocovmerge@latest"
+  mkdir /tmp/gocovmerge && cd /tmp/gocovmerge
+  go mod init gocovmerge
+  go get github.com/wadey/gocovmerge@b5bfa59ec0ad golang.org/x/tools@v0.22.0
+  xx-go install github.com/wadey/gocovmerge
+  cd /
   mkdir /out
   if ! xx-info is-cross; then
     /go/bin/gotestsum --version
@@ -420,8 +426,8 @@ ENV BUILDKIT_SETUP_CGROUPV2_ROOT=1
 ENV CGO_ENABLED=0
 ENV GOTESTSUM_FORMAT=standard-verbose
 COPY --link --from=gotestsum /out /usr/bin/
-COPY --link --from=minio /opt/bin/minio /usr/bin/
-COPY --link --from=minio-mc /usr/bin/mc /usr/bin/
+COPY --link --from=minio /opt/bitnami/minio/bin/minio /usr/bin/
+COPY --link --from=minio-mc /opt/bitnami/minio-client/bin/mc /usr/bin/
 COPY --link --from=nydus /out/nydus-static/* /usr/bin/
 COPY --link --from=stargz-snapshotter /out/* /usr/bin/
 COPY --link --from=rootlesskit /rootlesskit /usr/bin/
