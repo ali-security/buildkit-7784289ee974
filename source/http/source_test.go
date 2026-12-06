@@ -187,6 +187,61 @@ func TestHTTPDefaultName(t *testing.T) {
 	ref = nil
 }
 
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	name := "escape" + identity.NewID()
+	id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: "../../../" + name}
+
+	h, err := hs.Resolve(ctx, id, nil, nil)
+	require.NoError(t, err)
+
+	_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+
+	ref, err := h.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	defer func() {
+		if ref != nil {
+			ref.Release(context.TODO())
+			ref = nil
+		}
+	}()
+
+	mountable, err := ref.Mount(ctx, true, nil)
+	require.NoError(t, err)
+
+	mounts, release, err := mountable.Mount()
+	require.NoError(t, err)
+	if release != nil {
+		defer release()
+	}
+	require.Len(t, mounts, 1)
+	dir := mounts[0].Source
+
+	// the file is written inside the snapshot using only its base name
+	dt, err := os.ReadFile(filepath.Join(dir, name))
+	require.NoError(t, err)
+	require.Equal(t, []byte("content1"), dt)
+
+	// nothing is written to the traversal target outside of the snapshot
+	_, err = os.Lstat(filepath.Join(dir, "..", "..", "..", name))
+	require.Truef(t, os.IsNotExist(err), "file escaped the snapshot directory: %v", err)
+}
+
 func TestHTTPInvalidURL(t *testing.T) {
 	t.Parallel()
 	ctx := context.TODO()
